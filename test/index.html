@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js 粒子山茶花動畫</title>
+    <style>
+        body { margin: 0; background-color: #000; overflow: hidden; }
+        #ui {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: white;
+            font-family: sans-serif;
+            text-align: center;
+            user-select: none;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+<div id="ui">
+    <p>模型：山茶.glb</p>
+    <p>按住空白鍵：消散 | 放開：聚合</p>
+</div>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    // --- 1. 場景基礎設定 ---
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.z = 5;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    // --- 2. 創建粒子貼圖 (發光軟圓點) ---
+    function createCircleTexture() {
+        const size = 128;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const context = canvas.getContext('2d');
+        const gradient = context.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+        gradient.addColorStop(0, 'rgba(255,255,255,1)');
+        gradient.addColorStop(0.2, 'rgba(255,255,255,0.5)');
+        gradient.addColorStop(0.5, 'rgba(255,255,255,0.1)');
+        gradient.addColorStop(1, 'rgba(255,255,255,0)');
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, size, size);
+        return new THREE.CanvasTexture(canvas);
+    }
+
+    // --- 3. 著色器材質 (ShaderMaterial) ---
+    const particleMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+            uTime: { value: 0 },
+            uProgress: { value: 0 }, // 0: 聚合, 1: 消散
+            uTexture: { value: createCircleTexture() }
+        },
+        vertexShader: `
+            uniform float uTime;
+            uniform float uProgress;
+            attribute vec3 aRandom; // 每個粒子隨機的方向位移量
+            varying float vOpacity;
+
+            void main() {
+                vec3 pos = position;
+
+                // 1. 基礎噪聲抖動 (輕微漂浮)
+                pos.x += sin(uTime * 1.5 + position.y * 10.0) * 0.02;
+                pos.y += cos(uTime * 1.5 + position.x * 10.0) * 0.02;
+
+                // 2. 消散動畫：根據 uProgress 向外擴散
+                pos += aRandom * uProgress * 3.0;
+
+                // 3. 計算透明度：消散越多越透明
+                vOpacity = 1.0 - uProgress * 0.8;
+
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                
+                // 根據距離調整大小
+                gl_PointSize = (15.0 + 5.0 * sin(uTime + position.z)) * (1.0 / -mvPosition.z);
+                gl_Position = projectionMatrix * mvPosition;
+            }
+        `,
+        fragmentShader: `
+            uniform sampler2D uTexture;
+            varying float vOpacity;
+            void main() {
+                vec4 texColor = texture2D(uTexture, gl_PointCoord);
+                // 使用淺粉色 (山茶花色調)
+                gl_FragColor = texColor * vec4(1.0, 0.85, 0.9, vOpacity);
+            }
+        `,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+
+    // --- 4. 加載模型並處理頂點 ---
+    let points;
+    let targetProgress = 0;
+    const loader = new GLTFLoader();
+
+    loader.load('./山茶.glb', (gltf) => {
+        const vertices = [];
+        gltf.scene.traverse((child) => {
+            if (child.isMesh) {
+                // 獲取幾何體頂點
+                const posAttr = child.geometry.attributes.position;
+                for (let i = 0; i < posAttr.count; i++) {
+                    vertices.push(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i));
+                }
+            }
+        });
+
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+
+        // 隨機方向屬性 (用於消散)
+        const randoms = new Float32Array(vertices.length);
+        for (let i = 0; i < vertices.length; i++) {
+            randoms[i] = (Math.random() - 0.5) * 2.0;
+        }
+        geometry.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 3));
+
+        points = new THREE.Points(geometry, particleMaterial);
+        scene.add(points);
+        
+        // 自動調整模型中心
+        const box = new THREE.Box3().setFromObject(points);
+        const center = box.getCenter(new THREE.Vector3());
+        points.position.sub(center); 
+
+    }, undefined, (err) => {
+        console.error("請檢查路徑下是否有 山茶.glb 文件", err);
+    });
+
+    // --- 5. 互動控制 ---
+    window.addEventListener('keydown', (e) => { if (e.code === 'Space') targetProgress = 1; });
+    window.addEventListener('keyup', (e) => { if (e.code === 'Space') targetProgress = 0; });
+
+    // --- 6. 動畫循環 ---
+    const clock = new THREE.Clock();
+    function animate() {
+        requestAnimationFrame(animate);
+        const delta = clock.getDelta();
+        const elapsedTime = clock.getElapsedTime();
+
+        if (points) {
+            // 慢慢旋轉
+            points.rotation.y += delta * 0.2;
+
+            // 平滑插值動畫 (Lerp)
+            particleMaterial.uniforms.uProgress.value = THREE.MathUtils.lerp(
+                particleMaterial.uniforms.uProgress.value,
+                targetProgress,
+                0.05
+            );
+            
+            particleMaterial.uniforms.uTime.value = elapsedTime;
+        }
+
+        controls.update();
+        renderer.render(scene, camera);
+    }
+
+    animate();
+
+    // 視窗縮放處理
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+</script>
+</body>
+</html>
